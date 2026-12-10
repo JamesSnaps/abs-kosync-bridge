@@ -100,6 +100,22 @@ class ABSClient:
         r.raise_for_status()
         return float(r.json().get('currentTime', 0) or 0)
 
+    def _item_duration(self, item_id):
+        cache = self.__dict__.setdefault('_durations', {})
+        hit = cache.get(item_id)
+        if hit and time.time() - hit[0] < 3600:
+            return hit[1]
+        try:
+            item = requests.get(f"{self.base_url}/api/items/{item_id}", headers=self.headers, timeout=15)
+            if item.status_code == 200:
+                duration = float(item.json().get('media', {}).get('duration') or 0)
+                if duration > 0:
+                    cache[item_id] = (time.time(), duration)
+                    return duration
+        except Exception as e:
+            logger.warning(f"  Could not read item duration: {e}")
+        return 0
+
     def update_progress(self, item_id, timestamp):
         # Read-modify-write. Blindly sending duration=0/isFinished=False wipes
         # the real duration and un-finishes completed books.
@@ -115,20 +131,12 @@ class ABSClient:
 
         payload = {"currentTime": timestamp}
 
-        duration = existing.get('duration') or 0
-        if duration <= 0:
-            # An existing record can carry duration=0 (earlier versions of this
-            # client wrote that unconditionally). Without a duration we cannot
-            # send `progress`, and ABS then shows a stale percentage that
-            # disagrees with its own remaining-time figure. Fall back to the
-            # item's real duration.
-            try:
-                item = requests.get(f"{self.base_url}/api/items/{item_id}",
-                                    headers=self.headers, timeout=15)
-                if item.status_code == 200:
-                    duration = item.json().get('media', {}).get('duration') or 0
-            except Exception as e:
-                logger.warning(f"  Could not read item duration: {e}")
+        # The item's real duration comes first. The progress record's own
+        # `duration` can be wrong (0 from earlier versions of this client, or
+        # a stale length), and `progress` computed from it leaves ABS showing a
+        # percentage that disagrees with its own remaining time (23 h of a
+        # 26.8 h book shown as 53%). The record's value is only a fallback.
+        duration = self._item_duration(item_id) or existing.get('duration') or 0
 
         if duration > 0:
             payload['duration'] = duration
