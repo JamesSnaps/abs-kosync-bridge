@@ -96,6 +96,20 @@ class SyncCycle(unittest.TestCase):
             self.assertEqual(sum("can't find the KoSync position" in line for line in logs.output), 1)
             self.assertEqual(state["a"]["abs_ts"], 100.0)
 
+    def test_unread_book_without_state_is_logged_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            parser, _ = make_parser(tmp)
+            state = {}
+            m = self.manager(parser, (0.0, None), state)
+            m.abs_client.get_progress.return_value = 0.0
+            with self.assertLogs(main.logger, "WARNING") as logs:
+                m.sync_cycle()
+                m.sync_cycle()
+                m.sync_cycle()
+            self.assertEqual(sum("can't find the KoSync position" in line for line in logs.output), 1)
+            m.abs_client.update_progress.assert_not_called()
+            self.assertEqual(state, {})
+
     def test_failed_transcript_match_is_not_retried_every_cycle(self):
         with tempfile.TemporaryDirectory() as tmp:
             parser, _ = make_parser(tmp)
