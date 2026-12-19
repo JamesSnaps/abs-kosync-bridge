@@ -13,8 +13,10 @@ from fuzzysearch import find_near_matches
 
 logger = logging.getLogger(__name__)
 
+# KOReader writes /body/DocFragment[13]/body/p[5]/text().12; other clients (Bookspan)
+# write the same place with explicit first indexes: /body[1]/DocFragment[13]/body[1]/...
 XPOINTER_RE = re.compile(
-    r'^/body/DocFragment\[(?P<fragment>\d+)\]/body'
+    r'^/body(?:\[1\])?/DocFragment\[(?P<fragment>\d+)\]/body(?:\[1\])?'
     r'(?P<path>(?:/[\w:-]+(?:\[\d+\])?)*)'
     r'(?P<text>/text\(\)(?:\[(?P<text_position>\d+)\])?)?'
     r'(?:\.(?P<offset>\d+))?$'
@@ -368,8 +370,11 @@ class EbookParser:
 
             index = self._xpointer_to_index(spine_map, xpointer) if xpointer else None
             if index is None:
-                logger.warning(f"  Could not resolve position '{xpointer}'; using {percentage:.2%} instead.")
-                return self.get_text_at_percentage(filename, percentage)
+                # No guessing from the percentage: readers measure it differently
+                # (KOReader by page layout, Readium by resource size), so it can
+                # land many pages from where the reader really is.
+                logger.warning(f"  Could not resolve position '{xpointer}'.")
+                return None
 
             start = max(0, min(index, len(full_text) - POSITION_TEXT_LENGTH))
             return full_text[start:start + POSITION_TEXT_LENGTH]
@@ -379,6 +384,20 @@ class EbookParser:
         except Exception as e:
             logger.error(f"  Error extracting text from {filename}: {e}")
             return None
+
+    def resolve_xpointer(self, filename, xpointer):
+        """Character offset of an xpointer, or None if it can't be found in the book.
+
+        Unlike get_position_index there is no percentage fallback. Errors reading
+        the book itself are raised.
+        """
+        if not xpointer:
+            return None
+        book_path = self._resolve_book_path(filename)
+        full_text, spine_map = self.extract_text_and_map(book_path)
+        if not full_text:
+            return None
+        return self._xpointer_to_index(spine_map, xpointer)
 
     def get_position_index(self, filename, xpointer, percentage):
         """Character offset of a reading position, or None if the book can't be read."""
