@@ -239,15 +239,32 @@ class SyncManager:
                 logger.error(f"Fetch failed for {abs_title}: {e}")
                 continue
 
-            kosync_char = self.ebook_parser.get_position_index(ebook_filename, kosync_xpointer, kosync_progress)
-            if kosync_char is None:
-                logger.error(f"Could not read a position in {ebook_filename}; skipping {abs_title}")
-                continue
-
             ## Define and set defaults if empty.
             defaults = {"abs_ts": 0, "kosync_pct": 0, "last_updated": 0, "kosync_char": 0}
             existing_data = self.state.get(abs_id, {})
             prev_state = defaults | existing_data
+
+            # A KoSync position this bridge can't use (an xpointer it can't find in
+            # the book, or one with no transcript match) is remembered, and the
+            # ebook side counts as unchanged until the reader moves on. The audio is
+            # never moved from a guessed percentage, and it isn't retried every cycle.
+            kosync_key = kosync_xpointer or f"pct:{kosync_progress:.6f}"
+            if kosync_key == prev_state.get('kosync_ignored'):
+                kosync_char = prev_state['kosync_char']
+            else:
+                try:
+                    kosync_char = self.ebook_parser.resolve_xpointer(ebook_filename, kosync_xpointer)
+                except Exception as e:
+                    logger.error(f"Could not read a position in {ebook_filename}; skipping {abs_title}: {e}")
+                    continue
+                if kosync_char is None:
+                    logger.warning(f"⏸️  '{abs_title}': can't find the KoSync position '{kosync_key}' in the ebook. "
+                                   f"Leaving the audiobook where it is until the ebook position changes.")
+                    prev_state['kosync_ignored'] = kosync_key
+                    kosync_char = prev_state['kosync_char']
+                    if existing_data:
+                        self.state[abs_id] = prev_state
+                        self._save_state()
 
             # State saved before kosync_char existed has nothing to compare with.
             # Start from here rather than treat the whole position as a move.
@@ -332,17 +349,23 @@ class SyncManager:
                             else:
                                 retry_reason = "ABS write failed"
                         else:
-                            logger.error("  ❌ Transcript text match FAILED.")
-                            retry_reason = "Transcript text match failed"
+                            logger.error("  ❌ Transcript text match FAILED. Leaving the audiobook where it is until the ebook position changes.")
+                            prev_state['kosync_ignored'] = kosync_key
+                            self.state[abs_id] = prev_state
+                            self._save_state()
                     else:
-                        retry_reason = "No ebook text at this position"
+                        logger.warning("  No ebook text at this position. Leaving the audiobook where it is until the ebook position changes.")
+                        prev_state['kosync_ignored'] = kosync_key
+                        self.state[abs_id] = prev_state
+                        self._save_state()
 
                 if updated_ok:
+                    prev_state.pop('kosync_ignored', None)
                     prev_state['last_updated'] = time.time()
                     self.state[abs_id] = prev_state
                     self._save_state()
                     logger.info("  💾 State saved.")
-                else:
+                elif retry_reason:
                     logger.warning(f"  ⏭️  {retry_reason}, state not saved. Will retry next cycle.")
             except Exception as e:
                 logger.error(f"   Error syncing {abs_title}: {e}")
