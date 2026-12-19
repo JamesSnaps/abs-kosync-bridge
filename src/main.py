@@ -249,7 +249,9 @@ class SyncManager:
             # ebook side counts as unchanged until the reader moves on. The audio is
             # never moved from a guessed percentage, and it isn't retried every cycle.
             kosync_key = kosync_xpointer or f"pct:{kosync_progress:.6f}"
-            if kosync_key == prev_state.get('kosync_ignored'):
+            # Books with no saved state yet (nothing read or synced) keep it in memory.
+            unsaved_ignored = self.__dict__.setdefault('_unsaved_ignored', {})
+            if kosync_key in (prev_state.get('kosync_ignored'), unsaved_ignored.get(abs_id)):
                 kosync_char = prev_state['kosync_char']
             else:
                 try:
@@ -265,6 +267,8 @@ class SyncManager:
                     if existing_data:
                         self.state[abs_id] = prev_state
                         self._save_state()
+                    else:
+                        unsaved_ignored[abs_id] = kosync_key
 
             # State saved before kosync_char existed has nothing to compare with.
             # Start from here rather than treat the whole position as a move.
