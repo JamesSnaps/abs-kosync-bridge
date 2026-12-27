@@ -100,6 +100,15 @@ class ABSClient:
         r.raise_for_status()
         return float(r.json().get('currentTime', 0) or 0)
 
+    def get_progress_details(self, item_id):
+        """(when the place last moved, in seconds since 1970 or 0; whether the book is finished)."""
+        r = requests.get(f"{self.base_url}/api/me/progress/{item_id}", headers=self.headers, timeout=15)
+        if r.status_code == 404:
+            return 0.0, False
+        r.raise_for_status()
+        data = r.json()
+        return float(data.get('lastUpdate') or 0) / 1000, bool(data.get('isFinished'))
+
     def _item_duration(self, item_id):
         cache = self.__dict__.setdefault('_durations', {})
         hit = cache.get(item_id)
@@ -272,15 +281,27 @@ class KoSyncClient:
         # As with ABS: only a genuine "nothing recorded" answer may return 0.0.
         # Network errors and auth failures must raise so the sync cycle skips
         # this book rather than rewinding it to the start.
-        headers = {"x-auth-user": self.user, "x-auth-key": self.auth_token, 'accept': 'application/vnd.koreader.v1+json'}
-        url = f"{self.base_url}/syncs/progress/{doc_id}"
-        r = requests.get(url, headers=headers, timeout=15)
-        if r.status_code == 404:
-            return 0.0, None
-        r.raise_for_status()
-        data = r.json() or {}
+        data = self._get_document(doc_id)
         # A synced-but-unread document can come back with an empty body.
         return float(data.get('percentage', 0) or 0), data.get('progress') or None
+
+    def get_timestamp(self, doc_id):
+        """When the position was recorded, in seconds since 1970, or 0."""
+        return float(self._get_document(doc_id).get('timestamp') or 0)
+
+    def _get_document(self, doc_id):
+        headers = {"x-auth-user": self.user, "x-auth-key": self.auth_token, 'accept': 'application/vnd.koreader.v1+json'}
+        url = f"{self.base_url}/syncs/progress/{doc_id}"
+        for attempt in range(1, KOSYNC_ATTEMPTS + 1):
+            r = requests.get(url, headers=headers, timeout=15)
+            if r.status_code == 404:
+                return {}
+            # Waited out: skipping instead would always skip the books at the end of the list.
+            if r.status_code == 429 and attempt < KOSYNC_ATTEMPTS:
+                time.sleep(_retry_after_seconds(r))
+                continue
+            r.raise_for_status()
+            return r.json() or {}
 
     def update_progress(self, doc_id, percentage, xpath=None):
         headers = {"x-auth-user": self.user, "x-auth-key": self.auth_token, 'accept': 'application/vnd.koreader.v1+json', 'content-type': 'application/json'}
@@ -305,7 +326,7 @@ class KoSyncClient:
         # The sync cycle reads every mapped book in a burst just before this
         # write, which can exhaust the server's rate limit (korrosync defaults
         # to a burst of 5), so a 429 is retried after the advertised wait.
-        for attempt in range(1, KOSYNC_WRITE_ATTEMPTS + 1):
+        for attempt in range(1, KOSYNC_ATTEMPTS + 1):
             try:
                 r = requests.put(url, headers=headers, json=payload, timeout=15)
             except Exception as e:
@@ -316,9 +337,9 @@ class KoSyncClient:
                 logger.info(f"  KoSync updated successfully (HTTP {r.status_code})")
                 return True
 
-            if r.status_code == 429 and attempt < KOSYNC_WRITE_ATTEMPTS:
+            if r.status_code == 429 and attempt < KOSYNC_ATTEMPTS:
                 wait = _retry_after_seconds(r)
-                logger.warning(f"  KoSync rate limited, retrying in {wait:.0f}s ({attempt}/{KOSYNC_WRITE_ATTEMPTS})")
+                logger.warning(f"  KoSync rate limited, retrying in {wait:.0f}s ({attempt}/{KOSYNC_ATTEMPTS})")
                 time.sleep(wait)
                 continue
 
@@ -327,7 +348,7 @@ class KoSyncClient:
         return False
 
 
-KOSYNC_WRITE_ATTEMPTS = 4
+KOSYNC_ATTEMPTS = 4
 
 
 def _retry_after_seconds(response, default=2.0, cap=10.0):
