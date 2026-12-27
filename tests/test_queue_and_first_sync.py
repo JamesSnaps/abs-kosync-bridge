@@ -117,6 +117,41 @@ class FirstSync(WithDb):
         self.assertEqual(self.first((5000, 1, False), (0.2, AT_30, 9))[1:], (False, True))
 
 
+class LaterSyncs(WithDb):
+    def book(self):
+        self.mappings({"abs_id": "a", "status": "active"})
+        m = self.manager()
+        m.state = {"a": {"abs_ts": 100.0, "kosync_pct": 0.0, "last_updated": 0, "kosync_char": 0}}
+        m.abs_client.get_progress.return_value = 900.0
+        m.abs_client.update_progress.return_value = m.kosync_client.update_progress.return_value = True
+        m.transcriber.find_time_for_text.return_value = 555.0
+        return m
+
+    def test_when_both_moved_the_newer_place_wins(self):
+        for audio_at, ebook_at, writes_audio in [(10, 20, True), (20, 10, False)]:
+            m = self.book()
+            m.kosync_client.get_position.return_value = (0.2, AT_30)
+            m.kosync_client.get_timestamp.return_value = ebook_at
+            m.abs_client.get_progress_details.return_value = (audio_at, False)
+            m.transcriber.get_text_at_time.return_value = "Paragraph 60 says something unique number 60. Paragraph 61 says something unique number 61."
+            m.sync_cycle()
+            self.assertEqual((m.abs_client.update_progress.called, m.kosync_client.update_progress.called), (writes_audio, not writes_audio))
+
+    def test_audio_the_ebook_does_not_have_is_searched_for_once(self):
+        m = self.book()
+        m.kosync_client.get_position.return_value = (0.0, None)
+        m.ebook_parser.find_text_location = mock.Mock(return_value=(None, None, None))
+        m.transcriber.get_text_at_time.return_value = "An interview after the story."
+        m.sync_cycle()
+        m.sync_cycle()
+        self.assertEqual(m.ebook_parser.find_text_location.call_count, 1)
+        m.abs_client.get_progress.return_value = 980.0
+        m.ebook_parser.find_text_location.return_value = (0.3, "/body/DocFragment[1]/body/p[60]", 2000)
+        m.sync_cycle()
+        self.assertTrue(m.kosync_client.update_progress.called)
+        self.assertNotIn("abs_ignored", m.state["a"])
+
+
 class Reads(WithDb):
     def test_idle_books_take_turns(self):
         m = self.manager_with_state()

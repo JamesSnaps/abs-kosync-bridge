@@ -228,7 +228,7 @@ class SyncManager:
                 transcript_path = self.transcriber.process_audio(abs_id, audio_files)
 
                 logger.info("   Priming ebook cache...")
-                self.ebook_parser.extract_text_and_map(mapping['ebook_filename'])
+                self.ebook_parser.extract_text_and_map(self.ebook_parser._resolve_book_path(mapping['ebook_filename']))
 
                 self._update_mapping(abs_id, transcript_file=str(transcript_path), status='active')
                 logger.info(f"✅ Job complete! {abs_title} is now active and syncing.")
@@ -337,6 +337,9 @@ class SyncManager:
             # A move below the threshold leaves state alone, so small moves add up
             # until they cross it instead of being lost one at a time.
             abs_changed = abs_delta > self.delta_abs_thresh
+            # Audio the ebook doesn't have (credits, an interview after the story) isn't
+            # searched for again until the listener moves on.
+            if prev_state.get('abs_ignored') == abs_progress: abs_changed = False
             kosync_changed = kosync_delta > self.delta_kosync_char_thresh
 
             if abs_delta > 0 and not abs_changed:
@@ -352,8 +355,14 @@ class SyncManager:
             
             source = "ABS" if abs_changed else "KOSYNC"
             if abs_changed and kosync_changed:
-                logger.warning(f"  ⚠️ Conflict! Defaulting to ABS.")
-                source = "ABS"
+                # Both moved since the last cycle that saw this book: the later one is where they are now.
+                try:
+                    newer = self.kosync_client.get_timestamp(kosync_id) > self.abs_client.get_progress_details(abs_id)[0]
+                except Exception as e:
+                    logger.error(f"Fetch failed for {abs_title}: {e}")
+                    continue
+                source = "KOSYNC" if newer else "ABS"
+                logger.warning(f"  ⚠️ Conflict! Following the newer place: {source}.")
 
             if not existing_data:
                 try:
@@ -397,8 +406,10 @@ class SyncManager:
                             else:
                                 retry_reason = "KoSync write failed"
                         else:
-                            logger.error("  ❌ Ebook text match FAILED.")
-                            retry_reason = "Ebook text match failed"
+                            logger.error("  ❌ Ebook text match FAILED. Leaving the ebook where it is until the audio position changes.")
+                            prev_state['abs_ignored'] = abs_progress
+                            self.state[abs_id] = prev_state
+                            self._save_state()
                     else:
                         retry_reason = "No transcript text at this time"
                 else:
@@ -428,6 +439,7 @@ class SyncManager:
 
                 if updated_ok:
                     prev_state.pop('kosync_ignored', None)
+                    prev_state.pop('abs_ignored', None)
                     prev_state['last_updated'] = time.time()
                     self.state[abs_id] = prev_state
                     self._save_state()
