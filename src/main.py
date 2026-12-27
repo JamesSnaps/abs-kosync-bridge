@@ -4,6 +4,8 @@ import json
 import schedule
 import logging
 import sys
+import threading
+import zlib
 from pathlib import Path
 from rapidfuzz import process, fuzz
 
@@ -44,6 +46,15 @@ BOOKS_DIR = Path("/books")
 DB_FILE = DATA_DIR / "mapping_db.json"
 STATE_FILE = DATA_DIR / "last_state.json"
 
+# A book the bridge meets for the first time: a place older than this is left where it is.
+FIRST_SYNC_DAYS = 30
+# A book neither side has moved in this long is looked at every IDLE_EVERY cycles, not each one.
+# Reading 100 books from KoSync every minute runs into its rate limit.
+IDLE_DAYS = 7
+IDLE_EVERY = 5
+# How often a transcription that a restart cut short is started again before it's left as crashed.
+MAX_ATTEMPTS = 3
+
 class SyncManager:
     def __init__(self):
         logger.info("Initializing Sync Manager...")
@@ -75,12 +86,15 @@ class SyncManager:
         logger.info("----------------------------------------")
 
     def cleanup_stale_jobs(self):
+        # A restart (a rebuild, a reboot) cuts a transcription short: it starts again. One that
+        # keeps taking the process down with it stops being tried.
         dirty = False
         for mapping in self.db['mappings']:
             if mapping.get('status') == 'processing':
                 title = mapping.get('abs_title', 'Unknown')
-                logger.warning(f"⚠️  CRASH DETECTED: Job for '{title}' was interrupted.")
-                mapping['status'] = 'crashed'
+                again = mapping.get('attempts', 1) < MAX_ATTEMPTS
+                logger.warning(f"⚠️  Job for '{title}' was interrupted. {'Starting it again.' if again else 'Giving up.'}")
+                mapping['status'] = 'pending' if again else 'crashed'
                 dirty = True
         if dirty: self._save_db()
 
@@ -90,7 +104,17 @@ class SyncManager:
         return {"mappings": []}
 
     def _save_db(self):
-        with open(DB_FILE, 'w') as f: json.dump(self.db, f, indent=4)
+        # In one step: the sync cycle, Bookspan and cron read this while a transcription runs.
+        tmp = DB_FILE.with_suffix('.json.tmp')
+        with open(tmp, 'w') as f: json.dump(self.db, f, indent=4)
+        os.replace(tmp, DB_FILE)
+
+    def _update_mapping(self, abs_id, **fields):
+        """Changes one mapping in the file as it is now, so pairs added meanwhile are kept."""
+        self.db = self._load_db()
+        for mapping in self.db['mappings']:
+            if mapping['abs_id'] == abs_id: mapping.update(fields)
+        self._save_db()
 
     def _load_state(self):
         if STATE_FILE.exists():
@@ -184,49 +208,75 @@ class SyncManager:
         print("✅ Job Queued Successfully!")
 
     def check_pending_jobs(self):
-        self.db = self._load_db()
-        for mapping in self.db['mappings']:
-            if mapping.get('status') == 'pending':
-                abs_title = mapping.get('abs_title', 'Unknown')
-                logger.info(f"🚀 Found pending job for: {abs_title}")
-                
-                mapping['status'] = 'processing'
-                self._save_db()
-                
-                try:
-                    audio_files = self.abs_client.get_audio_files(mapping['abs_id'])
-                    if not audio_files:
-                        logger.error(f"❌ No audio files found for {abs_title}.")
-                        mapping['status'] = 'failed'
-                        self._save_db()
-                        continue
+        """Transcribes every queued book, one at a time. Runs on its own thread (start_jobs)."""
+        while True:
+            mapping = next((m for m in self._load_db()['mappings'] if m.get('status') == 'pending'), None)
+            if mapping is None: return
+            abs_id = mapping['abs_id']
+            abs_title = mapping.get('abs_title', 'Unknown')
+            logger.info(f"🚀 Found pending job for: {abs_title}")
+            self._update_mapping(abs_id, status='processing', attempts=mapping.get('attempts', 0) + 1)
 
-                    logger.info("   Starting transcription...")
-                    transcript_path = self.transcriber.process_audio(mapping['abs_id'], audio_files)
-                    
-                    logger.info("   Priming ebook cache...")
-                    self.ebook_parser.extract_text_and_map(mapping['ebook_filename'])
+            try:
+                audio_files = self.abs_client.get_audio_files(abs_id)
+                if not audio_files:
+                    logger.error(f"❌ No audio files found for {abs_title}.")
+                    self._update_mapping(abs_id, status='failed')
+                    continue
 
-                    mapping['transcript_file'] = str(transcript_path)
-                    mapping['status'] = 'active'
-                    self._save_db()
-                    logger.info(f"✅ Job complete! {abs_title} is now active and syncing.")
+                logger.info("   Starting transcription...")
+                transcript_path = self.transcriber.process_audio(abs_id, audio_files)
 
-                except Exception as e:
-                    logger.error(f"❌ Job failed for {abs_title}: {e}")
-                    mapping['status'] = 'failed_retry_later' 
-                    self._save_db()
+                logger.info("   Priming ebook cache...")
+                self.ebook_parser.extract_text_and_map(mapping['ebook_filename'])
 
-    def sync_cycle(self):
+                self._update_mapping(abs_id, transcript_file=str(transcript_path), status='active')
+                logger.info(f"✅ Job complete! {abs_title} is now active and syncing.")
+
+            except Exception as e:
+                logger.error(f"❌ Job failed for {abs_title}: {e}")
+                self._update_mapping(abs_id, status='failed_retry_later')
+
+    def start_jobs(self):
+        """A transcription takes hours: places keep syncing meanwhile, so it has its own thread."""
+        jobs = self.__dict__.get('_jobs')
+        if jobs and jobs.is_alive(): return
+        self._jobs = threading.Thread(target=self.check_pending_jobs, name="transcription", daemon=True)
+        self._jobs.start()
+
+    def _first_sync_source(self, abs_id, kosync_id, kosync_progress, abs_changed, kosync_changed):
+        """Which side a book met for the first time follows, or None to leave both places alone.
+
+        Books are paired long after they were read. Copying an old or finished place would give it
+        today's date, so the book would come back as being read, or as finished today.
+        """
+        abs_at, abs_finished = self.abs_client.get_progress_details(abs_id)
+        kosync_at = self.kosync_client.get_timestamp(kosync_id)
+        kosync_finished = kosync_progress >= 0.99
+        if (abs_finished and abs_at >= kosync_at) or (kosync_finished and kosync_at >= abs_at): return None
+        since = time.time() - FIRST_SYNC_DAYS * 86400
+        sides = []
+        if abs_changed and not abs_finished and abs_at >= since: sides.append((abs_at, "ABS"))
+        if kosync_changed and not kosync_finished and kosync_at >= since: sides.append((kosync_at, "KOSYNC"))
+        return max(sides)[1] if sides else None
+
+    def _due(self, abs_id):
+        """Whether this cycle looks at a book: each one, unless it hasn't moved for a while."""
+        if time.time() - self.state.get(abs_id, {}).get('last_updated', 0) < IDLE_DAYS * 86400: return True
+        return zlib.crc32(abs_id.encode()) % IDLE_EVERY == self._cycle % IDLE_EVERY
+
+    def run_cycle(self):
+        self._cycle = self.__dict__.get('_cycle', -1) + 1
+        self.sync_cycle(due=self._due)
+
+    def sync_cycle(self, due=lambda abs_id: True):
         logger.debug("Starting Sync Cycle...")
-        self.db = self._load_db() 
-        
-        if not self.db['mappings']: return
-
-        for mapping in self.db['mappings']:
+        # Its own copy: the transcription thread has self.db.
+        for mapping in self._load_db()['mappings']:
             if mapping.get('status', 'active') != 'active': continue
                 
             abs_id = mapping['abs_id']
+            if not due(abs_id): continue
             kosync_id = mapping['kosync_doc_id']
             transcript_path = mapping['transcript_file']
             ebook_filename = mapping['ebook_filename']
@@ -305,6 +355,19 @@ class SyncManager:
                 logger.warning(f"  ⚠️ Conflict! Defaulting to ABS.")
                 source = "ABS"
 
+            if not existing_data:
+                try:
+                    source = self._first_sync_source(abs_id, kosync_id, kosync_progress, abs_changed, kosync_changed)
+                except Exception as e:
+                    logger.error(f"Fetch failed for {abs_title}: {e}")
+                    continue
+                if source is None:
+                    logger.info("  🕰️  Old or finished places. Leaving both, and syncing from the next move.")
+                    prev_state.update(abs_ts=abs_progress, kosync_pct=kosync_progress, kosync_char=kosync_char)
+                    self.state[abs_id] = prev_state
+                    self._save_state()
+                    continue
+
             updated_ok = False
             # Set when this change could not be synced: no text at the position,
             # no match on the other side, or the server rejected the write. State
@@ -376,11 +439,11 @@ class SyncManager:
 
     def run_daemon(self):
         period = int(os.getenv("SYNC_PERIOD_MINS", 5))
-        schedule.every(period).minutes.do(self.sync_cycle)
-        schedule.every(1).minutes.do(self.check_pending_jobs)
+        schedule.every(period).minutes.do(self.run_cycle)
+        schedule.every(1).minutes.do(self.start_jobs)
         
         logger.info(f"Daemon running. Sync every {period} mins. Checking queue every 1 min.")
-        self.check_pending_jobs()
+        self.start_jobs()
         
         while True:
             schedule.run_pending()
